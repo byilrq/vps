@@ -100,7 +100,7 @@ def test_message() -> str:
     cfg = parse_config(CONFIG_FILE)
     now = shanghai_now().strftime("%Y.%m.%d.%H:%M")
     return "\n".join([
-        "🎯node",
+        "💋node",
         f"📆时间: {now}",
         "🔖标题: 这是来自 push.py 的测试推送",
         f"🧬链接: {cfg.get('NS_URL', '') or 'https://rss.nodeseek.com/?sortBy=postTime'}",

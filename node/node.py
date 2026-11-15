@@ -1754,7 +1754,7 @@ class NodeMonitor:
             if status == "已推送":
                 continue
             lines.extend([
-                f"🎯node:【{hit}】",
+                f"💋node:【{hit}】",
                 f"📆时间: {now_time}",
                 f"🔖标题: {title}",
                 f"🧬链接: {row.get('url', '')}",
@@ -1794,7 +1794,7 @@ class NodeMonitor:
             self.logger.info(f"[node] 缓存更新 {changes} 条")
         return "ok", changes
 
-    def _collect_matches_for(self, raw_keywords: str, window: int, mark_sent: bool, tag: str = "node", skip_keywords: str = "") -> Tuple[str, List[str]]:
+    def _collect_matches_for(self, raw_keywords: str, window: int, mark_sent: bool, tag: str = "node", skip_keywords: str = "", icon: str = "💋") -> Tuple[str, List[str]]:
         matcher = KeywordMatcher(raw_keywords)
         skip_matcher = KeywordMatcher(skip_keywords)
         if not matcher.tokens:
@@ -1812,7 +1812,7 @@ class NodeMonitor:
             if not hit:
                 continue
             lines.extend([
-                f"🎯{tag}:【{hit}】",
+                f"{icon}{tag}:【{hit}】",
                 f"📆时间: {now_time}",
                 f"🔖标题: {title}",
                 f"🧬链接: {entry.get('url', '')}",
@@ -1830,7 +1830,7 @@ class NodeMonitor:
 
     def _collect_silent_matches(self, window: int, mark_sent: bool) -> Tuple[str, List[str]]:
         self.reload_config()
-        return self._collect_matches_for(self.config.get("SILENT_KEYWORDS", ""), window, mark_sent, tag="node静默")
+        return self._collect_matches_for(self.config.get("SILENT_KEYWORDS", ""), window, mark_sent, tag="node", icon="🥷")
 
     def _mark_sent(self, ids: List[str]) -> None:
         changed = False
@@ -1900,7 +1900,7 @@ class NodeMonitor:
 
     def test_notification(self) -> bool:
         msg = "\n".join([
-            "🎯node",
+            "💋node",
             f"📆时间: {fmt_time()}",
             "🔖标题: 这是来自 Python 脚本的测试推送",
             f"🧬链接: {self.config.get('NS_URL', DEFAULT_URL)}",
@@ -2265,12 +2265,12 @@ __INLINE_SKIN_CSS__
     <section class="card keyword-card">
       <form id="keywordForm" autocomplete="off" onsubmit="return false;">
         <div class="keyword-header">
-          <h2 class="keyword-title">关键词 <span class="title-rule">采用空格间隔，&amp;表示与关系</span></h2>
+          <h2 class="keyword-title">💋关键词 <span class="title-rule">采用空格间隔，&amp;表示与关系</span></h2>
           <button id="actionBtn" type="button" onclick="handleAction()">__ACTION_LABEL__</button>
         </div>
           <textarea id="keywords" name="keywords" spellcheck="false" __READONLY__ placeholder="例如：抽奖 甲&乙 amd&7950x&盒装&国行">__SAFE_KEYWORDS__</textarea>
         <div class="keyword-header silent-header">
-          <h2 class="keyword-title">静默关键词 <span class="title-rule">采用空格间隔，&amp;表示与关系；全天优先级1（静默）</span></h2>
+          <h2 class="keyword-title">🥷关键词 <span class="title-rule">采用空格间隔，&amp;表示与关系；全天优先级1（静默）</span></h2>
         </div>
           <textarea id="silent_keywords" name="silent_keywords" spellcheck="false" __READONLY__ placeholder="例如：开机 测速&结果">__SAFE_SILENT_KEYWORDS__</textarea>
         <div id="keywordMessage" class="__MSG_CLASS__">__SAFE_MESSAGE__</div>
