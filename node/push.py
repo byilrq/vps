@@ -34,10 +34,10 @@ def shanghai_now() -> datetime:
 
 
 def is_shanghai_quiet_hours(at=None) -> bool:
-    """上海时间 [22:30, 次日08:00) 自动降为 ntfy Priority=1。"""
+    """上海时间 [23:00, 次日08:00) 自动降为 ntfy Priority=1。"""
     current = shanghai_now() if at is None else at.astimezone(SHANGHAI_TZ)
     minute_of_day = current.hour * 60 + current.minute
-    return minute_of_day >= (22 * 60 + 30) or minute_of_day < 8 * 60
+    return minute_of_day >= (23 * 60) or minute_of_day < 8 * 60
 
 
 def parse_config(path: Path) -> dict:
@@ -72,7 +72,7 @@ def ntfy_send(content: str, priority=None) -> bool:
         priority = (cfg.get("NTFY_PRIORITY", "3") or "3").strip()
     if priority not in {"1", "2", "3", "4", "5"}:
         priority = "3"
-    # 22:30-次日08:00 上海时间统一优先级1，其他时段使用用户设定值。
+    # 23:00-次日08:00 上海时间统一优先级1，其他时段使用用户设定值。
     if is_shanghai_quiet_hours():
         priority = "1"
     if not url or not topic:

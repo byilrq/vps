@@ -12,7 +12,7 @@ import threading
 import sys
 import tempfile
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -37,7 +37,10 @@ import xml.etree.ElementTree as ET
 WORK_DIR = Path(os.environ.get("NODE_WORK_DIR", "/root/node"))
 CONFIG_FILE = WORK_DIR / "node_config.txt"
 LOG_FILE = WORK_DIR / "node.log"
-CRON_LOG = WORK_DIR / "node_cron.log"
+# 旧日志只用于首次升级迁移；新程序统一向 node.log 写入。
+LEGACY_LOG_FILES = (WORK_DIR / "node_cron.log", WORK_DIR / "keywords_audit.log")
+LOG_FILE_LOCK = WORK_DIR / ".node_log.lock"
+MAX_LOG_LINES = 2000
 STATE_JSON = WORK_DIR / "node_state.json"
 LAST_NODE_TXT = WORK_DIR / "last_node.txt"
 CACHE_JSON = WORK_DIR / ".node_http_cache.json"
@@ -46,12 +49,9 @@ PID_FILE = WORK_DIR / ".node_python.pid"
 LOCK_FILE = WORK_DIR / ".node_python.lock"
 WEB_PID_FILE = WORK_DIR / ".node_keyword_web.pid"
 WEB_LOCK_FILE = WORK_DIR / ".node_keyword_web.lock"
-LOG_RESET_FILE = WORK_DIR / ".log_last_reset_day"
 RUN_ENABLED_FILE = WORK_DIR / ".node_run_enabled"
 WEB_RESTART_FILE = WORK_DIR / ".node_web_restart"
 KEYWORDS_FILE = WORK_DIR / "keywords.json"
-KEYWORDS_BACKUP_FILE = WORK_DIR / "keywords.json.bak"
-KEYWORDS_AUDIT_LOG = WORK_DIR / "keywords_audit.log"
 # 皮肤和主程序合并：HTML 直接内联本 CSS，不需要额外部署静态文件。
 INLINE_SKIN_CSS = r"""
 :root {
@@ -874,10 +874,10 @@ def shanghai_now() -> datetime:
 
 
 def is_shanghai_quiet_hours(at: Optional[datetime] = None) -> bool:
-    """上海时间 [22:30, 次日08:00) 强制 ntfy Priority=1。"""
+    """上海时间 [23:00, 次日08:00) 强制 ntfy Priority=1。"""
     current = shanghai_now() if at is None else at.astimezone(SHANGHAI_TZ)
     minute_of_day = current.hour * 60 + current.minute
-    return minute_of_day >= (22 * 60 + 30) or minute_of_day < 8 * 60
+    return minute_of_day >= (23 * 60) or minute_of_day < 8 * 60
 
 
 def server_clock_info() -> Dict[str, object]:
@@ -892,10 +892,31 @@ def server_clock_info() -> Dict[str, object]:
 
 
 def ensure_workdir() -> None:
+    """创建工作目录；首次升级时将两个旧日志安全并入 node.log。"""
     WORK_DIR.mkdir(parents=True, exist_ok=True)
-    for p in (LOG_FILE, CRON_LOG):
-        if not p.exists():
-            p.touch()
+    with LOG_FILE_LOCK.open("a+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            LOG_FILE.touch(exist_ok=True)
+            # 保持旧文件原始内容；先刷盘再删除来源，异常时旧文件仍可恢复。
+            for old_path in LEGACY_LOG_FILES:
+                if not old_path.is_file():
+                    continue
+                with old_path.open("r", encoding="utf-8", errors="replace") as source, \
+                        LOG_FILE.open("a", encoding="utf-8") as destination:
+                    destination.write(f"{now_str()} [日志合并] 开始迁移 {old_path.name}\n")
+                    last_newline = True
+                    for line in source:
+                        destination.write(line)
+                        last_newline = line.endswith("\n")
+                    if not last_newline:
+                        destination.write("\n")
+                    destination.write(f"{now_str()} [日志合并] 完成迁移 {old_path.name}\n")
+                    destination.flush()
+                    os.fsync(destination.fileno())
+                old_path.unlink()
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
 def now_str() -> str:
@@ -926,19 +947,25 @@ class Logger:
     def __init__(self, debug: bool = False):
         self.debug = debug
 
-    def _write(self, path: Path, message: str) -> None:
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(f"{now_str()} {message}\n")
+    def _write(self, message: str) -> None:
+        # 监控线程、网页线程及关键字修改共享同一文件锁，避免与日志裁剪互相覆盖。
+        with LOG_FILE_LOCK.open("a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                with LOG_FILE.open("a", encoding="utf-8") as fh:
+                    fh.write(f"{now_str()} {message}\n")
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
     def info(self, message: str) -> None:
         if self.debug:
-            self._write(LOG_FILE, message)
+            self._write(message)
 
     def event(self, message: str) -> None:
-        self._write(CRON_LOG, message)
+        self._write(message)
 
     def error(self, message: str) -> None:
-        self._write(LOG_FILE, message)
+        self._write(message)
 
 
 def parse_shell_config(path: Path) -> Dict[str, str]:
@@ -1062,31 +1089,20 @@ def _keyword_digest(value: str) -> str:
 def _append_keywords_audit(source: str, client_ip: str, old_data: Dict[str, str], new_data: Dict[str, str], action: str = "save") -> None:
     try:
         line = (
-            f"{now_str()} action={action} source={source or '-'} ip={client_ip or '-'} "
+            f"[关键词审计] action={action} source={source or '-'} ip={client_ip or '-'} "
             f"keywords={_keyword_digest(old_data.get('keywords', ''))}->{_keyword_digest(new_data.get('keywords', ''))} "
-            f"silent={_keyword_digest(old_data.get('silent_keywords', ''))}->{_keyword_digest(new_data.get('silent_keywords', ''))}\n"
+            f"silent={_keyword_digest(old_data.get('silent_keywords', ''))}->{_keyword_digest(new_data.get('silent_keywords', ''))}"
         )
-        with KEYWORDS_AUDIT_LOG.open("a", encoding="utf-8") as fh:
-            fh.write(line)
+        Logger(False).event(line)
     except Exception:
         pass
 
 
 def _load_keywords_json() -> Dict[str, str]:
+    # 仅以 keywords.json 为准，不创建或自动恢复 keywords.json.bak。
     data = _read_keywords_file(KEYWORDS_FILE)
     if data is not None:
         return data
-
-    backup = _read_keywords_file(KEYWORDS_BACKUP_FILE)
-    if backup is not None:
-        # 主文件损坏/为空时自动恢复最近一次有效备份。
-        with _KEYWORDS_WRITE_LOCK:
-            current = _read_keywords_file(KEYWORDS_FILE)
-            if current is None:
-                _atomic_write_keywords_file(KEYWORDS_FILE, backup)
-                _append_keywords_audit("recovery", "", backup, backup, action="restore")
-        return backup
-
     return {"keywords": "", "silent_keywords": ""}
 
 
@@ -1124,19 +1140,9 @@ def _save_keywords_json(
         raise ValueError("禁止未确认地清空全部关键词")
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     with _KEYWORDS_WRITE_LOCK:
-        current = _read_keywords_file(KEYWORDS_FILE)
-        if current is None:
-            current = _read_keywords_file(KEYWORDS_BACKUP_FILE)
-        old_data = current or {"keywords": "", "silent_keywords": ""}
-
-        # 只用有效的旧数据刷新备份，避免把损坏/空文件覆盖到 .bak。
-        if current is not None:
-            _atomic_write_keywords_file(KEYWORDS_BACKUP_FILE, current)
-
+        old_data = _read_keywords_file(KEYWORDS_FILE) or {"keywords": "", "silent_keywords": ""}
+        # 原子替换单一正式文件；临时文件仅在写入期间存在，不保存历史版本。
         _atomic_write_keywords_file(KEYWORDS_FILE, payload)
-        # 首次创建时也生成一份可恢复备份；后续保存则保留保存前的上一版。
-        if current is None and _read_keywords_file(KEYWORDS_BACKUP_FILE) is None:
-            _atomic_write_keywords_file(KEYWORDS_BACKUP_FILE, payload)
         _append_keywords_audit(source, client_ip, old_data, payload)
 
 
@@ -1479,8 +1485,8 @@ class NodeMonitor:
             priority = (self.config.get("NTFY_PRIORITY", "3") or "3").strip()
         if priority not in {"1", "2", "3", "4", "5"}:
             priority = "3"
-        # 最终发送层统一执行上海时间 22:30-次日08:00 静默规则；
-        # 其余时间使用用户设定的优先级（包括补充/原静默关键词推送）。
+        # 上海时间 23:00-次日08:00 所有消息 Priority=1；
+        # 静默关键词在任何时段显式传入 Priority=1。
         if is_shanghai_quiet_hours():
             priority = "1"
         if not url or not topic:
@@ -1599,7 +1605,7 @@ class NodeMonitor:
             url = str(post.get("url", ""))
             hit = matcher.match(title)
             silent_hit = silent_matcher.match(title)
-            display_hit = hit or silent_hit
+            display_hit = silent_hit or hit
             old_all = all_by_id.get(id_, {})
             old_hit = hit_by_id.get(id_, {})
             sent, push_status = self._push_status_for_id(
@@ -1653,7 +1659,7 @@ class NodeMonitor:
                 title = str(entry.get("title", ""))
                 hit = matcher.match(title)
                 silent_hit = silent_matcher.match(title)
-                display_hit = hit or silent_hit
+                display_hit = silent_hit or hit
                 sent, push_status = self._push_status_for_id(id_, fallback_sent=bool(entry.get("sent", False)))
                 row = {
                     "id": id_,
@@ -1682,7 +1688,7 @@ class NodeMonitor:
             title = str(row.get("title", ""))
             hit = matcher.match(title)
             silent_hit = silent_matcher.match(title)
-            display_hit = hit or silent_hit
+            display_hit = silent_hit or hit
             row["matched"] = bool(display_hit)
             row["hit"] = display_hit
             sent, push_status = self._push_status_for_id(
@@ -1725,6 +1731,7 @@ class NodeMonitor:
         exclude_ids = exclude_ids or set()
         self.reload_config()
         matcher = KeywordMatcher(self.config.get("KEYWORDS", ""))
+        silent_matcher = KeywordMatcher(self.config.get("SILENT_KEYWORDS", ""))
         if not matcher.tokens:
             return [], []
         lines: List[str] = []
@@ -1736,7 +1743,8 @@ class NodeMonitor:
                 continue
             title = str(row.get("title", ""))
             hit = matcher.match(title)
-            if not hit:
+            # 同时符合两类规则时静默优先，补推也不得产生普通通知。
+            if not hit or silent_matcher.match(title):
                 continue
             state_entry = self.state.entries.get(id_)
             already_sent = bool(state_entry.get("sent")) if state_entry else bool(row.get("sent"))
@@ -1786,8 +1794,9 @@ class NodeMonitor:
             self.logger.info(f"[node] 缓存更新 {changes} 条")
         return "ok", changes
 
-    def _collect_matches_for(self, raw_keywords: str, window: int, mark_sent: bool, tag: str = "node") -> Tuple[str, List[str]]:
+    def _collect_matches_for(self, raw_keywords: str, window: int, mark_sent: bool, tag: str = "node", skip_keywords: str = "") -> Tuple[str, List[str]]:
         matcher = KeywordMatcher(raw_keywords)
+        skip_matcher = KeywordMatcher(skip_keywords)
         if not matcher.tokens:
             return "", []
         now_time = fmt_time()
@@ -1797,6 +1806,8 @@ class NodeMonitor:
             if mark_sent and entry.get("sent"):
                 continue
             title = str(entry.get("title", ""))
+            if skip_matcher.match(title):
+                continue
             hit = matcher.match(title)
             if not hit:
                 continue
@@ -1812,11 +1823,14 @@ class NodeMonitor:
 
     def _collect_matches(self, window: int, mark_sent: bool) -> Tuple[str, List[str]]:
         self.reload_config()
-        return self._collect_matches_for(self.config.get("KEYWORDS", ""), window, mark_sent)
+        return self._collect_matches_for(
+            self.config.get("KEYWORDS", ""), window, mark_sent,
+            skip_keywords=self.config.get("SILENT_KEYWORDS", ""),
+        )
 
     def _collect_silent_matches(self, window: int, mark_sent: bool) -> Tuple[str, List[str]]:
         self.reload_config()
-        return self._collect_matches_for(self.config.get("SILENT_KEYWORDS", ""), window, mark_sent, tag="node补充")
+        return self._collect_matches_for(self.config.get("SILENT_KEYWORDS", ""), window, mark_sent, tag="node静默")
 
     def _mark_sent(self, ids: List[str]) -> None:
         changed = False
@@ -1847,7 +1861,7 @@ class NodeMonitor:
                 self._update_rss_push_status(ids_to_mark, "推送失败")
                 failed += 1
         if silent_text and silent_ids:
-            if self.ntfy_send(silent_text):
+            if self.ntfy_send(silent_text, priority="1"):
                 self._mark_sent(silent_ids)
                 self._update_rss_push_status(silent_ids, "已推送")
                 self.logger.event(f"[node] 静默关键词推送成功 {len(silent_ids)} 条")
@@ -1869,7 +1883,7 @@ class NodeMonitor:
         total = 0
         if text and ids_to_mark and self.send_message(text):
             total += len(ids_to_mark)
-        if silent_text and silent_ids and self.ntfy_send(silent_text):
+        if silent_text and silent_ids and self.ntfy_send(silent_text, priority="1"):
             total += len(silent_ids)
         return total if total else -1
 
@@ -1896,28 +1910,43 @@ class NodeMonitor:
     def trim_logs_if_needed(self, every_n_loops: int, loop_count: int) -> None:
         if every_n_loops <= 0 or loop_count % every_n_loops != 0:
             return
-        today = shanghai_now().strftime("%Y-%m-%d")
-        last_day = ""
-        if LOG_RESET_FILE.exists():
+        # 不再按天清空 node.log：三类日志合并后需要保留关键词审计与运行事件。
+        # 单文件最多保留最近 MAX_LOG_LINES 行，避免日志无限占用 VPS 磁盘。
+        with LOG_FILE_LOCK.open("a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             try:
-                last_day = LOG_RESET_FILE.read_text(encoding="utf-8").strip()
-            except Exception:
-                last_day = ""
-        if last_day != today:
-            for path in (LOG_FILE, CRON_LOG):
-                path.write_text("", encoding="utf-8")
-            LOG_RESET_FILE.write_text(today, encoding="utf-8")
-        for path, max_lines in ((LOG_FILE, 60), (CRON_LOG, 60), (LAST_NODE_TXT, 30)):
-            if not path.exists():
-                continue
+                if LOG_FILE.is_file():
+                    tail = deque(maxlen=MAX_LOG_LINES)
+                    count = 0
+                    with LOG_FILE.open("r", encoding="utf-8", errors="replace") as fh:
+                        for line in fh:
+                            tail.append(line)
+                            count += 1
+                    if count > MAX_LOG_LINES:
+                        fd, tmp_name = tempfile.mkstemp(prefix=".node_log.", suffix=".tmp", dir=str(WORK_DIR))
+                        try:
+                            os.fchmod(fd, LOG_FILE.stat().st_mode & 0o777)
+                            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                                fh.writelines(tail)
+                                fh.flush()
+                                os.fsync(fh.fileno())
+                            os.replace(tmp_name, LOG_FILE)
+                        finally:
+                            if os.path.exists(tmp_name):
+                                os.unlink(tmp_name)
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        # 兼容旧版状态文件的原有 30 行保留策略。
+        if LAST_NODE_TXT.is_file():
             try:
-                with path.open("r", encoding="utf-8") as fh:
-                    lines = fh.readlines()
-                if len(lines) > max_lines:
-                    with path.open("w", encoding="utf-8") as fh:
-                        fh.writelines(lines[-max_lines:])
+                with LAST_NODE_TXT.open("r", encoding="utf-8") as fh:
+                    last_lines = deque(fh, maxlen=30)
+                with LAST_NODE_TXT.open("r", encoding="utf-8") as fh:
+                    if sum(1 for _ in fh) > 30:
+                        with LAST_NODE_TXT.open("w", encoding="utf-8") as fh:
+                            fh.writelines(last_lines)
             except Exception:
-                continue
+                pass
 
     def monitor_loop(self) -> int:
         self.reload_config()
@@ -2241,7 +2270,7 @@ __INLINE_SKIN_CSS__
         </div>
           <textarea id="keywords" name="keywords" spellcheck="false" __READONLY__ placeholder="例如：抽奖 甲&乙 amd&7950x&盒装&国行">__SAFE_KEYWORDS__</textarea>
         <div class="keyword-header silent-header">
-          <h2 class="keyword-title">补充关键词 <span class="title-rule">采用空格间隔，&amp;表示与关系；推送优先级按时段执行</span></h2>
+          <h2 class="keyword-title">静默关键词 <span class="title-rule">采用空格间隔，&amp;表示与关系；全天优先级1（静默）</span></h2>
         </div>
           <textarea id="silent_keywords" name="silent_keywords" spellcheck="false" __READONLY__ placeholder="例如：开机 测速&结果">__SAFE_SILENT_KEYWORDS__</textarea>
         <div id="keywordMessage" class="__MSG_CLASS__">__SAFE_MESSAGE__</div>
@@ -2753,7 +2782,7 @@ def cmd_test() -> int:
 def cmd_status() -> int:
     clock = server_clock_info()
     print(f"服务器本地时间: {clock['server_local_time']} ({clock['server_timezone']})")
-    print(f"上海时间: {clock['shanghai_time']} | 静默优先级: {'1' if clock['quiet_hours'] else '使用配置值'}")
+    print(f"上海时间: {clock['shanghai_time']} | 普通关键词: {'1（夜间）' if clock['quiet_hours'] else '配置优先级'} | 静默关键词: 全天1级")
     pid = read_pid(PID_FILE)
     if pid and (is_target_process(pid, ["node.py", "run"]) or is_target_process(pid, ["node.py", "run-all"])):
         print(f"RUNNING pid={pid}")
